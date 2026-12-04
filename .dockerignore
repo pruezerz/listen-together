@@ -1,0 +1,12 @@
+node_modules
+*/node_modules
+dist
+*/dist
+.git
+.env
+.env.*
+tmp
+.cache
+*.cookies.txt
+*.log
+graphify-out

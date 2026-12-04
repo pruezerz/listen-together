@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*/dist/
+.env
+.env.*
+!.env.example
+tmp/
+.cache/
+*.cookies.txt
+yt-cookies.txt
+*.log
+.DS_Store
+graphify-out/
+*.tsbuildinfo

@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: listen-together
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
+      - key: AUDIO_CACHE_MAX_MB
+        value: "500"
+      - key: MAX_PLAYLIST_ITEMS
+        value: "50"
+      - key: ROOM_TTL_HOURS
+        value: "6"
