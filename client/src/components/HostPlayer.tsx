@@ -15,6 +15,14 @@ import type { PlaybackCommand, RoomState, TrackItem } from '@listen-together/sha
 import { useI18n } from '../i18n';
 import { formatDuration } from '../lib/format';
 import { getSocket } from '../lib/socket';
+import { getAccessToken } from '../lib/supabase';
+
+const audioSrc = (videoId: string): string => {
+  const token = getAccessToken();
+  return token
+    ? `/api/audio/${videoId}?token=${encodeURIComponent(token)}`
+    : `/api/audio/${videoId}`;
+};
 
 interface HostPlayerProps {
   room: RoomState;
@@ -100,7 +108,7 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
       setIsBuffering(true);
       setCurrentTime(0);
       setDuration(track.durationSeconds || 0);
-      audio.src = `/api/audio/${track.videoId}`;
+      audio.src = audioSrc(track.videoId);
       audio.load();
       void safePlay();
     },
@@ -274,7 +282,7 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
       activeTrackIdRef.current = next.id;
       setAudioError(null);
       setIsBuffering(true);
-      audio.src = `/api/audio/${next.videoId}`;
+      audio.src = audioSrc(next.videoId);
       audio.load();
       void safePlay();
     } else {

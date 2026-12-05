@@ -9,6 +9,15 @@ interface AuthConfig {
 
 let initPromise: Promise<SupabaseClient | null> | null = null;
 let cachedClient: SupabaseClient | null = null;
+let currentAccessToken: string | null = null;
+
+export function setAccessToken(token: string | null): void {
+  currentAccessToken = token;
+}
+
+export function getAccessToken(): string | null {
+  return currentAccessToken;
+}
 
 export function getSupabaseClient(): Promise<SupabaseClient | null> {
   if (cachedClient) return Promise.resolve(cachedClient);
@@ -45,6 +54,10 @@ export function isProfileAllowed(profile: UserProfile | null): boolean {
   if (profile.access_status !== 'active') return false;
   if (!profile.plan_expires_at) return true;
   return new Date(profile.plan_expires_at).getTime() > Date.now();
+}
+
+export function isProfileSuspended(profile: UserProfile | null): boolean {
+  return Boolean(profile && profile.role !== 'admin' && profile.access_status === 'suspended');
 }
 
 export async function fetchAllProfiles(client: SupabaseClient): Promise<UserProfile[]> {

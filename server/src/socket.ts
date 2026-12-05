@@ -5,20 +5,27 @@ import type {
   ErrorCode,
   RoomState,
   ServerToClientEvents,
+  UserProfile,
 } from '@listen-together/shared';
 import { audioCache } from './audioCache.js';
 import { AppError } from './config.js';
 import { roomStore } from './roomStore.js';
-import { verifyHostAccess } from './supabase.js';
+import { verifyHostAccess, verifyUserAccess } from './supabase.js';
 import {
   fetchPlaylistMetadata,
   fetchRelatedTracks,
   fetchVideoMetadata,
   parseYouTubeUrl,
+  sanitizeYtDlpError,
 } from './youtube.js';
 
-type TypedIO = Server<ClientToServerEvents, ServerToClientEvents>;
-type TypedSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
+export interface SocketData {
+  user: UserProfile;
+  accessToken: string;
+}
+
+type TypedIO = Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
+type TypedSocket = Socket<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>;
 
 interface SocketSession {
   code: string;
@@ -56,10 +63,14 @@ function ensureAutoPlayQueued(io: TypedIO, room: RoomState): void {
 }
 
 function toError(err: unknown): { errorCode: ErrorCode; message: string } {
-  if (err instanceof AppError) return { errorCode: err.errorCode, message: err.message };
+  if (err instanceof AppError && err.errorCode !== 'EXTRACTION_FAILED') {
+    return { errorCode: err.errorCode, message: err.message };
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  console.error('[socket] error:', sanitizeYtDlpError(raw));
   return {
     errorCode: 'EXTRACTION_FAILED',
-    message: err instanceof Error ? err.message : 'Unexpected server error',
+    message: 'Extraction failed',
   };
 }
 
@@ -83,7 +94,13 @@ function prefetchRoomAudio(io: TypedIO, room: RoomState): void {
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : 'Audio fetch failed';
-        const failed = roomStore.setTrackAudioStatus(room.code, track.videoId, 'error', msg);
+        console.error(`[socket] prefetch failed for ${track.videoId}:`, sanitizeYtDlpError(msg));
+        const failed = roomStore.setTrackAudioStatus(
+          room.code,
+          track.videoId,
+          'error',
+          'Audio fetch failed'
+        );
         if (failed) io.to(room.code).emit('room:state', failed);
       });
   }
@@ -133,10 +150,28 @@ function withSession<P extends { code: string }, R>(
 }
 
 export function registerSocketHandlers(io: TypedIO): void {
+  io.use(async (socket, next) => {
+    try {
+      const token =
+        typeof socket.handshake.auth?.token === 'string'
+          ? socket.handshake.auth.token
+          : undefined;
+      const profile = await verifyUserAccess(token);
+      socket.data.user = profile;
+      socket.data.accessToken = token!;
+      next();
+    } catch (err) {
+      next(new Error(err instanceof AppError ? err.errorCode : 'AUTH_REQUIRED'));
+    }
+  });
+
   io.on('connection', (socket) => {
     socket.on('room:create', async (payload, ack) => {
       try {
-        await verifyHostAccess(payload.accessToken);
+        const token = payload.accessToken || socket.data.accessToken;
+        const profile = await verifyHostAccess(token);
+        socket.data.user = profile;
+        if (token) socket.data.accessToken = token;
         leaveCurrentRoom(io, socket);
         const { room, hostToken } = roomStore.createRoom(payload.clientId, payload.nickname);
         socketSessions.set(socket.id, { code: room.code, clientId: payload.clientId });
@@ -147,8 +182,12 @@ export function registerSocketHandlers(io: TypedIO): void {
       }
     });
 
-    socket.on('room:join', (payload, ack) => {
+    socket.on('room:join', async (payload, ack) => {
       try {
+        const token = payload.accessToken || socket.data.accessToken;
+        const profile = await verifyUserAccess(token);
+        socket.data.user = profile;
+        if (token) socket.data.accessToken = token;
         leaveCurrentRoom(io, socket);
         const { room, isHost } = roomStore.joinRoom(
           payload.code,

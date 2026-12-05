@@ -100,6 +100,8 @@ interface SettingsModalProps {
   room: RoomState;
   clientId: string;
   isHost: boolean;
+  userEmail?: string;
+  onSignOut?: () => Promise<void>;
   onClose: () => void;
   onToast: (msg: string, isError?: boolean) => void;
 }
@@ -108,6 +110,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   room,
   clientId,
   isHost,
+  userEmail,
+  onSignOut,
   onClose,
   onToast,
 }) => {
@@ -269,6 +273,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </div>
           </div>
+
+          {userEmail && onSignOut && (
+            <div className="pt-2 border-t border-[#404040]/60 flex items-center justify-between gap-2 text-xs">
+              <span className="text-[#A3A3A3] truncate">
+                {t('accountLabel')}: <span className="text-white">{userEmail}</span>
+              </span>
+              <button
+                type="button"
+                onClick={() => void onSignOut()}
+                className="px-3 py-1.5 rounded-lg border border-[#404040] hover:border-white text-white shrink-0 cursor-pointer"
+              >
+                {t('signOutBtn')}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

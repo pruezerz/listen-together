@@ -8,13 +8,38 @@ import { Server } from 'socket.io';
 import type {
   ClientToServerEvents,
   ServerToClientEvents,
+  UserProfile,
 } from '@listen-together/shared';
 import { audioCache } from './audioCache.js';
-import { config, getYtDlpCommand, initRuntimeConfig } from './config.js';
+import { AppError, config, getYtDlpCommand, initRuntimeConfig } from './config.js';
 import { roomStore } from './roomStore.js';
-import { registerSocketHandlers } from './socket.js';
-import { isAuthEnabled } from './supabase.js';
-import { searchYouTube } from './youtube.js';
+import { registerSocketHandlers, type SocketData } from './socket.js';
+import { extractBearerToken, isAuthEnabled, verifyUserAccess } from './supabase.js';
+import { sanitizeYtDlpError, searchYouTube } from './youtube.js';
+
+interface AuthedRequest extends express.Request {
+  user?: UserProfile;
+}
+
+function requireAuth(allowQueryToken = false): express.RequestHandler {
+  return async (req, res, next) => {
+    try {
+      const token = extractBearerToken(
+        req.headers.authorization,
+        allowQueryToken ? req.query.token : undefined
+      );
+      (req as AuthedRequest).user = await verifyUserAccess(token);
+      next();
+    } catch (err) {
+      const status = err instanceof AppError && err.errorCode === 'ACCESS_DENIED' ? 403 : 401;
+      const errorCode = err instanceof AppError ? err.errorCode : 'AUTH_REQUIRED';
+      res.status(status).json({
+        errorCode,
+        error: err instanceof Error ? err.message : 'Unauthorized',
+      });
+    }
+  };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
@@ -50,8 +75,9 @@ async function bootstrap(): Promise<void> {
     });
   });
 
-  app.get('/api/rooms/:code', (req, res) => {
-    const summary = roomStore.getRoomSummary(req.params.code);
+  app.get('/api/rooms/:code', requireAuth(), (req, res) => {
+    const code = typeof req.params.code === 'string' ? req.params.code : '';
+    const summary = roomStore.getRoomSummary(code);
     if (!summary.exists) {
       res.status(404).json(summary);
       return;
@@ -59,7 +85,7 @@ async function bootstrap(): Promise<void> {
     res.json(summary);
   });
 
-  app.get('/api/search', async (req, res) => {
+  app.get('/api/search', requireAuth(), async (req, res) => {
     const q = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     if (!q) {
       res.status(400).json({ error: 'Missing query' });
@@ -69,13 +95,15 @@ async function bootstrap(): Promise<void> {
       const results = await searchYouTube(q, 8);
       res.json({ results });
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Search failed';
-      res.status(502).json({ error: message });
+      const message = err instanceof Error ? sanitizeYtDlpError(err.message) : 'Search failed';
+      console.error('[api/search] error:', message);
+      res.status(502).json({ error: 'Search failed' });
     }
   });
 
-  app.get('/api/audio/:videoId', async (req, res) => {
-    const { videoId } = req.params;
+  // shortcut: query token for <audio> tag since HTMLMediaElement cannot send Authorization headers; upgrade to HttpOnly cookie if proxy URL logging is a concern
+  app.get('/api/audio/:videoId', requireAuth(true), async (req, res) => {
+    const videoId = typeof req.params.videoId === 'string' ? req.params.videoId : '';
     if (!VIDEO_ID_REGEX.test(videoId)) {
       res.status(400).json({ error: 'Invalid videoId' });
       return;
@@ -87,11 +115,13 @@ async function bootstrap(): Promise<void> {
         roomStore.getProtectedVideoIds()
       );
       res.setHeader('Content-Type', entry.mimeType);
-      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
       res.sendFile(entry.filePath);
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Audio extraction failed';
-      res.status(502).json({ error: message });
+      const message =
+        err instanceof Error ? sanitizeYtDlpError(err.message) : 'Audio extraction failed';
+      console.error('[api/audio] error:', message);
+      res.status(502).json({ error: 'Audio extraction failed' });
     }
   });
 
@@ -109,7 +139,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const httpServer = http.createServer(app);
-  const io = new Server<ClientToServerEvents, ServerToClientEvents>(httpServer, {
+  const io = new Server<ClientToServerEvents, ServerToClientEvents, Record<string, never>, SocketData>(httpServer, {
     cors: { origin: '*' },
     pingInterval: 20000,
     pingTimeout: 25000,

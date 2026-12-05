@@ -11,6 +11,58 @@ export interface VideoMetadata {
 }
 
 const VIDEO_ID_REGEX = /^[a-zA-Z0-9_-]{11}$/;
+const METADATA_TTL_MS = 15 * 60 * 1000;
+const METADATA_MAX_ENTRIES = 500;
+const SEARCH_TTL_MS = 5 * 60 * 1000;
+const SEARCH_MAX_ENTRIES = 100;
+const TRANSIENT_ERROR_REGEX =
+  /timed out|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|socket hang up|HTTP Error (429|5\d\d)|Temporary failure|Unable to download webpage|Connection reset/i;
+
+interface CacheEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const metadataCache = new Map<string, CacheEntry<VideoMetadata>>();
+const searchCache = new Map<string, CacheEntry<VideoMetadata[]>>();
+
+function getCached<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() > entry.expiresAt) {
+    cache.delete(key);
+    return undefined;
+  }
+  return entry.value;
+}
+
+function setCached<T>(
+  cache: Map<string, CacheEntry<T>>,
+  key: string,
+  value: T,
+  ttlMs: number,
+  maxEntries: number
+): void {
+  if (!cache.has(key) && cache.size >= maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  cache.set(key, { value, expiresAt: Date.now() + ttlMs });
+}
+
+export function sanitizeYtDlpError(raw: string): string {
+  return raw
+    .replace(/--cookies\s+\S+/gi, '--cookies <redacted>')
+    .replace(/(?:[A-Za-z]:\\|\/(?:tmp|app|var|home|Users)\/)[^\s'"]+/g, '<path>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 300);
+}
+
+export function isTransientYtDlpError(message: string): boolean {
+  return TRANSIENT_ERROR_REGEX.test(message);
+}
+
 const ALLOWED_HOSTS = new Set([
   'youtube.com',
   'www.youtube.com',
@@ -66,7 +118,7 @@ export function parseYouTubeUrl(rawUrl: string): {
   return { videoId, playlistId, isMixPlaylist: Boolean(playlistId?.startsWith('RD')) };
 }
 
-function runYtDlp(args: string[], timeoutMs = 45000): Promise<string> {
+function runYtDlpOnce(args: string[], timeoutMs: number): Promise<string> {
   const cmd = getYtDlpCommand();
   if (!cmd.available) {
     return Promise.reject(new AppError('EXTRACTION_FAILED', 'yt-dlp unavailable'));
@@ -107,6 +159,23 @@ function runYtDlp(args: string[], timeoutMs = 45000): Promise<string> {
   });
 }
 
+async function runYtDlp(args: string[], timeoutMs = 45000, retries = 1): Promise<string> {
+  for (let attempt = 1; attempt <= retries + 1; attempt++) {
+    try {
+      return await runYtDlpOnce(args, timeoutMs);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[yt-dlp] failed (attempt ${attempt}/${retries + 1}): ${sanitizeYtDlpError(msg)}`);
+      if (attempt <= retries && isTransientYtDlpError(msg)) {
+        await new Promise((r) => setTimeout(r, 1200));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new AppError('EXTRACTION_FAILED', 'yt-dlp failed');
+}
+
 interface RawEntry {
   id?: string;
   title?: string;
@@ -136,6 +205,12 @@ const toMeta = (raw: RawEntry, videoId: string): VideoMetadata => ({
 });
 
 export async function fetchVideoMetadata(videoId: string): Promise<VideoMetadata> {
+  if (!VIDEO_ID_REGEX.test(videoId)) {
+    throw new AppError('INVALID_URL', 'Invalid video ID');
+  }
+  const cached = getCached(metadataCache, videoId);
+  if (cached) return cached;
+
   const raw = await runYtDlp(
     ['--dump-single-json', '--no-playlist', '--skip-download', `https://www.youtube.com/watch?v=${videoId}`],
     30000
@@ -154,6 +229,7 @@ export async function fetchVideoMetadata(videoId: string): Promise<VideoMetadata
   if (meta.durationSeconds > config.maxTrackDurationSeconds) {
     throw new AppError('TRACK_TOO_LONG', 'Track exceeds max duration');
   }
+  setCached(metadataCache, videoId, meta, METADATA_TTL_MS, METADATA_MAX_ENTRIES);
   return meta;
 }
 
@@ -207,11 +283,22 @@ export async function fetchPlaylistMetadata(playlistId: string): Promise<VideoMe
 export async function searchYouTube(query: string, limit = 8): Promise<VideoMetadata[]> {
   const clean = query.trim().slice(0, 120);
   if (!clean) return [];
+  const cacheKey = `${limit}:${clean.toLowerCase()}`;
+  const cached = getCached(searchCache, cacheKey);
+  if (cached) return cached;
+
   const raw = await runYtDlp(
     ['--dump-single-json', '--flat-playlist', `ytsearch${limit}:${clean}`],
     25000
   );
-  return extractEntries(raw);
+  const results = extractEntries(raw);
+  setCached(searchCache, cacheKey, results, SEARCH_TTL_MS, SEARCH_MAX_ENTRIES);
+  for (const item of results) {
+    if (item.durationSeconds > 0 && item.durationSeconds <= config.maxTrackDurationSeconds) {
+      setCached(metadataCache, item.videoId, item, METADATA_TTL_MS, METADATA_MAX_ENTRIES);
+    }
+  }
+  return results;
 }
 
 export async function fetchRelatedTracks(

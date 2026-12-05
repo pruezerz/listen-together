@@ -105,7 +105,13 @@ export interface ClientToServerEvents {
     ack: (res: Ack<{ room: RoomState; hostToken: string }>) => void
   ) => void;
   'room:join': (
-    payload: { code: string; clientId: string; nickname: string; hostToken?: string },
+    payload: {
+      code: string;
+      clientId: string;
+      nickname: string;
+      hostToken?: string;
+      accessToken?: string;
+    },
     ack: (res: Ack<{ room: RoomState; isHost: boolean }>) => void
   ) => void;
   'room:leave': (payload: { code: string }) => void;

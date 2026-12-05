@@ -14,7 +14,12 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ReorderAction, RoomState, SearchResultItem } from '@listen-together/shared';
+import type {
+  ReorderAction,
+  RoomState,
+  SearchResultItem,
+  UserProfile,
+} from '@listen-together/shared';
 import { BrandLogo, LanguageToggle, useI18n } from '../i18n';
 import { formatDuration, getInitial, inspectYouTubeUrl } from '../lib/format';
 import { getSocket } from '../lib/socket';
@@ -25,16 +30,24 @@ import {
   saveHostToken,
   saveRecentRoom,
 } from '../lib/storage';
+import { getAccessToken } from '../lib/supabase';
 import { GuestNowPlaying } from './GuestNowPlaying';
 import { HostPlayer } from './HostPlayer';
 import { SettingsModal, ShareModal } from './RoomModals';
 
 interface RoomPageProps {
   roomCode: string;
+  profile: UserProfile;
   onLeave: () => void;
+  onSignOut: () => Promise<void>;
 }
 
-export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
+export const RoomPage: React.FC<RoomPageProps> = ({
+  roomCode,
+  profile,
+  onLeave,
+  onSignOut,
+}) => {
   const { t, tError } = useI18n();
   const clientId = getOrCreateClientId();
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -65,13 +78,18 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
   }, []);
 
   const joinRoom = useCallback(() => {
+    const nickname =
+      localStorage.getItem('lt_nickname')?.trim() ||
+      profile.display_name ||
+      getSavedNickname();
     getSocket().emit(
       'room:join',
       {
         code: roomCode,
         clientId,
-        nickname: getSavedNickname(),
+        nickname,
         hostToken: getHostToken(roomCode),
+        accessToken: getAccessToken() || undefined,
       },
       (res) => {
         if (!res.ok) {
@@ -83,7 +101,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
         saveRecentRoom(res.data.room.code);
       }
     );
-  }, [roomCode, clientId, tError]);
+  }, [roomCode, clientId, profile.display_name, tError]);
 
   useEffect(() => {
     const socket = getSocket();
@@ -92,6 +110,11 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
       joinRoom();
     };
     const onDisconnect = () => setConnected(false);
+    const onConnectError = (err: Error) => {
+      if (err.message === 'ACCESS_DENIED') {
+        setJoinError(tError('ACCESS_DENIED'));
+      }
+    };
     const onRoomState = (next: RoomState) => {
       if (next.code === roomCode.toUpperCase()) setRoom(next);
     };
@@ -102,6 +125,7 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
 
     socket.on('connect', onConnect);
     socket.on('disconnect', onDisconnect);
+    socket.on('connect_error', onConnectError);
     socket.on('room:state', onRoomState);
     socket.on('host:promoted', onHostPromoted);
 
@@ -110,11 +134,12 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
     return () => {
       socket.off('connect', onConnect);
       socket.off('disconnect', onDisconnect);
+      socket.off('connect_error', onConnectError);
       socket.off('room:state', onRoomState);
       socket.off('host:promoted', onHostPromoted);
       socket.emit('room:leave', { code: roomCode });
     };
-  }, [roomCode, joinRoom, showToast, t]);
+  }, [roomCode, joinRoom, showToast, t, tError]);
 
   useEffect(() => {
     if (addModalOpen) {
@@ -167,7 +192,18 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
 
     setSearching(true);
     try {
-      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`);
+      const token = getAccessToken();
+      const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (res.status === 401) {
+        showToast(tError('AUTH_REQUIRED'), true);
+        return;
+      }
+      if (res.status === 403) {
+        showToast(tError('ACCESS_DENIED'), true);
+        return;
+      }
       if (!res.ok) throw new Error('Search failed');
       const data = (await res.json()) as { results: SearchResultItem[] };
       setSearchResults(data.results || []);
@@ -647,6 +683,8 @@ export const RoomPage: React.FC<RoomPageProps> = ({ roomCode, onLeave }) => {
           room={room}
           clientId={clientId}
           isHost={isHost}
+          userEmail={profile.email}
+          onSignOut={onSignOut}
           onClose={() => setSettingsOpen(false)}
           onToast={showToast}
         />

@@ -5,7 +5,7 @@ Collaborative music queue web app for cars and hangouts. One device acts as the 
 ## Features
 - **Background / Lock-Screen Autoplay:** Pre-fetches `.m4a` audio via `yt-dlp` and serves HTTP Range (`206 Partial Content`) streams so mobile devices auto-advance even when locked.
 - **Car Mode & Wake Lock:** Pure-black OLED fullscreen mode with large controls, screen dimmer, and Screen Wake Lock toggle.
-- **Multi-Room & No Login:** 6-character code, QR code, share link, Host reconnect token, Host transfer, and offline-Host takeover.
+- **Multi-Room & Auth:** 6-character code, QR code, share link, Host reconnect token, Host transfer, offline-Host takeover, and mandatory Supabase Auth.
 - **Strict FIFO Queue + Controls:** Up/Down/Top reorder, Guest self-delete, Host **Open Control** toggle, Play History (1-click re-add), YouTube Playlist import (up to 50), duplicate protection, nicknames, and **TH / EN** language switch.
 
 ## Local Development
@@ -25,6 +25,11 @@ npm run build
 npm start
 ```
 
+Tests:
+```bash
+npm test -w server
+```
+
 ## Cloud Deploy (Railway / Render / VPS)
 
 This repo includes a single-container `Dockerfile`, `railway.toml`, and `render.yaml`:
@@ -37,14 +42,18 @@ This repo includes a single-container `Dockerfile`, `railway.toml`, and `render.
   ```
 
 ### If YouTube blocks Cloud IP (`Sign in to confirm you're not a bot`)
-Export YouTube cookies as `cookies.txt`, base64-encode it, and set `YT_DLP_COOKIES_B64` in your cloud service environment variables:
+Export YouTube cookies as `cookies.txt` from an **Incognito window using a dedicated account** (close the window immediately without reusing that account in a browser so YouTube does not rotate the cookies), base64-encode it, and set `YT_DLP_COOKIES_B64` in your cloud service environment variables:
 ```bash
 base64 -w 0 cookies.txt
 ```
+The server also caches YouTube search results/metadata in memory and automatically retries transient network/rate-limit errors once.
 
-### Supabase Auth & Host Permissions
-Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in `.env` (or cloud env vars) to require sign-in and approval before creating rooms (Guests joining via QR/code still need no login).
-- New signups default to `access_status = 'pending'`.
-- Approve users in **Supabase Dashboard → Table Editor → `profiles`** by setting `access_status` to `'active'` (or `role` to `'admin'`).
+### Supabase Auth & Permissions
+Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in `.env` (or cloud env vars). All users must sign in to use the app:
+- New signups default to `access_status = 'pending'` and can join existing rooms and queue tracks.
+- Creating rooms requires `access_status = 'active'` (unexpired) or `role = 'admin'`.
+- Users with `access_status = 'suspended'` (non-admin) are blocked everywhere.
+- Sign-ups include an in-app email verification & callback screen; add your app URL to **Supabase Dashboard → Authentication → URL Configuration → Redirect URLs** (and consider enabling **Leaked Password Protection** under Auth settings).
+- Approve or suspend users from the in-app **Admin Panel** or **Supabase Dashboard → Table Editor → `profiles`**.
 
 See [.env.example](./.env.example) for all optional environment variables.

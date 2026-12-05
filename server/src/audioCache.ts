@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { TrackAudioStatus } from '@listen-together/shared';
 import { AppError, config, getYtDlpBaseArgs, getYtDlpCommand } from './config.js';
+import { isTransientYtDlpError, sanitizeYtDlpError } from './youtube.js';
 
 export interface CachedAudioEntry {
   videoId: string;
@@ -113,34 +114,49 @@ class AudioCacheManager {
       `https://www.youtube.com/watch?v=${videoId}`,
     ];
 
-    await new Promise<void>((resolve, reject) => {
-      const child = spawn(cmd.bin, args, { shell: false, windowsHide: true });
-      let stderr = '';
-      let settled = false;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(cmd.bin, args, { shell: false, windowsHide: true });
+          let stderr = '';
+          let settled = false;
 
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        child.kill('SIGKILL');
-        reject(new AppError('EXTRACTION_FAILED', 'Audio download timed out'));
-      }, 120000);
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            child.kill('SIGKILL');
+            reject(new AppError('EXTRACTION_FAILED', 'Audio download timed out'));
+          }, 120000);
 
-      child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
-      child.on('error', (err) => {
-        clearTimeout(timer);
-        if (!settled) {
-          settled = true;
-          reject(new AppError('EXTRACTION_FAILED', err.message));
+          child.stderr.on('data', (c: Buffer) => (stderr += c.toString('utf8')));
+          child.on('error', (err) => {
+            clearTimeout(timer);
+            if (!settled) {
+              settled = true;
+              reject(new AppError('EXTRACTION_FAILED', err.message));
+            }
+          });
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            if (settled) return;
+            settled = true;
+            if (code === 0) resolve();
+            else reject(new AppError('EXTRACTION_FAILED', stderr.trim() || `yt-dlp audio exit ${code}`));
+          });
+        });
+        break;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(
+          `[audioCache] yt-dlp failed for ${videoId} (attempt ${attempt}/2): ${sanitizeYtDlpError(msg)}`
+        );
+        if (attempt === 1 && isTransientYtDlpError(msg)) {
+          await new Promise((r) => setTimeout(r, 1500));
+          continue;
         }
-      });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (settled) return;
-        settled = true;
-        if (code === 0) resolve();
-        else reject(new AppError('EXTRACTION_FAILED', stderr.trim() || `yt-dlp audio exit ${code}`));
-      });
-    });
+        throw err;
+      }
+    }
 
     const matched = fs.readdirSync(config.audioCacheDir).find((f) => {
       const ext = path.extname(f).toLowerCase();
