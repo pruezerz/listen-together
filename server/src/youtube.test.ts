@@ -19,12 +19,17 @@ test('isTransientYtDlpError distinguishes transient network failures from perman
   assert.equal(isTransientYtDlpError('yt-dlp unavailable'), false);
 });
 
-test('sanitizeYtDlpError redacts cookie paths, collapses whitespace, and truncates', () => {
-  const dirty = 'ERROR:\n  --cookies /tmp/listen-together/yt-cookies.txt   ' + 'x'.repeat(400);
+test('sanitizeYtDlpError redacts cookie paths, proxy credentials, collapses whitespace, and truncates', () => {
+  const dirty =
+    'ERROR:\n  --cookies /tmp/listen-together/yt-cookies.txt --proxy http://user:secret@proxy.example.com:8080 socks5://u:p@1.2.3.4:1080 ' +
+    'x'.repeat(400);
   const clean = sanitizeYtDlpError(dirty);
   assert.equal(clean.includes('\n'), false);
   assert.equal(clean.includes('yt-cookies.txt'), false);
+  assert.equal(clean.includes('secret'), false);
+  assert.equal(clean.includes('u:p'), false);
   assert.equal(clean.includes('--cookies <redacted>'), true);
+  assert.equal(clean.includes('--proxy <redacted>'), true);
   assert.equal(clean.length, 300);
 });
 

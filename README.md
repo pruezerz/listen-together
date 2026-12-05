@@ -42,11 +42,12 @@ This repo includes a single-container `Dockerfile`, `railway.toml`, and `render.
   ```
 
 ### If YouTube blocks Cloud IP (`Sign in to confirm you're not a bot`)
-Export YouTube cookies as `cookies.txt` from an **Incognito window using a dedicated account** (close the window immediately without reusing that account in a browser so YouTube does not rotate the cookies), base64-encode it, and set `YT_DLP_COOKIES_B64` in your cloud service environment variables:
+- **Best option (most reliable for lock-screen playback):** Set `YT_DLP_PROXY` to a Residential Proxy URL (e.g. `http://user:pass@host:port`) so `yt-dlp` avoids Cloud/Datacenter IP blocks.
+- **Alternative (cookies):** Export YouTube cookies as `cookies.txt` from an **Incognito window using a dedicated account** (close the window immediately without reusing that account in a browser so YouTube does not rotate the cookies), base64-encode it, and set `YT_DLP_COOKIES_B64` in your cloud service environment variables:
 ```bash
 base64 -w 0 cookies.txt
 ```
-The server also caches YouTube search results/metadata in memory and automatically retries transient network/rate-limit errors once.
+The Docker image includes `ffmpeg` to convert non-m4a streams (e.g. `.webm`/`.opus`) to `.m4a` for iOS Safari compatibility, and the server caches YouTube search results/metadata in memory with a single retry on transient errors.
 
 ### Supabase Auth & Permissions
 Set `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` in `.env` (or cloud env vars). All users must sign in to use the app:

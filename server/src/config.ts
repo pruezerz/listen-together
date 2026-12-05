@@ -40,6 +40,7 @@ export const config = {
   port: posInt(process.env.PORT, 3001),
   supabaseUrl: process.env.SUPABASE_URL?.trim() || '',
   supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY?.trim() || '',
+  ytDlpProxy: process.env.YT_DLP_PROXY?.trim() || '',
   audioCacheDir: path.resolve(
     process.env.AUDIO_CACHE_DIR?.trim() || path.join(os.tmpdir(), 'listen-together-cache')
   ),
@@ -57,6 +58,9 @@ let ytDlpCmd: YtDlpCommand = {
   supportsJsRuntimes: false,
 };
 let cookiesFilePath: string | null = null;
+let ffmpegAvailable = false;
+
+export const hasFfmpeg = (): boolean => ffmpegAvailable;
 
 async function probe(bin: string, prefixArgs: string[]): Promise<YtDlpCommand | null> {
   try {
@@ -96,6 +100,13 @@ export async function initRuntimeConfig(): Promise<YtDlpCommand> {
     cookiesFilePath = path.resolve(cookiePathEnv);
   }
 
+  try {
+    await execFileAsync('ffmpeg', ['-version'], { timeout: 5000, windowsHide: true });
+    ffmpegAvailable = true;
+  } catch {
+    ffmpegAvailable = false;
+  }
+
   const customBin = process.env.YT_DLP_PATH?.trim();
   const candidates = customBin
     ? [{ bin: customBin, prefixArgs: [] }]
@@ -121,5 +132,6 @@ export function getYtDlpBaseArgs(): string[] {
   const args = [...ytDlpCmd.prefixArgs, '--no-warnings'];
   if (ytDlpCmd.supportsJsRuntimes) args.push('--js-runtimes', 'node');
   if (cookiesFilePath) args.push('--cookies', cookiesFilePath);
+  if (config.ytDlpProxy) args.push('--proxy', config.ytDlpProxy);
   return args;
 }

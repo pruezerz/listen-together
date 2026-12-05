@@ -11,7 +11,7 @@ import type {
   UserProfile,
 } from '@listen-together/shared';
 import { audioCache } from './audioCache.js';
-import { AppError, config, getYtDlpCommand, initRuntimeConfig } from './config.js';
+import { AppError, config, getYtDlpCommand, hasFfmpeg, initRuntimeConfig } from './config.js';
 import { roomStore } from './roomStore.js';
 import { registerSocketHandlers, type SocketData } from './socket.js';
 import { extractBearerToken, isAuthEnabled, verifyUserAccess } from './supabase.js';
@@ -61,6 +61,8 @@ async function bootstrap(): Promise<void> {
         available: cmd.available,
         version: cmd.version,
         supportsJsRuntimes: cmd.supportsJsRuntimes,
+        ffmpegAvailable: hasFfmpeg(),
+        proxyConfigured: Boolean(config.ytDlpProxy),
       },
       roomsCount: roomStore.getRoomCount(),
       cacheSizeMb: audioCache.getCacheSizeMb(),

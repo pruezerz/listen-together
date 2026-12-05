@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { TrackAudioStatus } from '@listen-together/shared';
-import { AppError, config, getYtDlpBaseArgs, getYtDlpCommand } from './config.js';
+import { AppError, config, getYtDlpBaseArgs, getYtDlpCommand, hasFfmpeg } from './config.js';
 import { isTransientYtDlpError, sanitizeYtDlpError } from './youtube.js';
 
 export interface CachedAudioEntry {
@@ -107,8 +107,12 @@ class AudioCacheManager {
       ...getYtDlpBaseArgs(),
       '-f',
       'bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio[ext=mp4]/bestaudio',
+      ...(hasFfmpeg() ? ['--extract-audio', '--audio-format', 'm4a'] : []),
       '--no-playlist',
       '--no-part',
+      '--force-overwrites',
+      '--concurrent-fragments',
+      '4',
       '-o',
       path.join(config.audioCacheDir, `${videoId}.%(ext)s`),
       `https://www.youtube.com/watch?v=${videoId}`,
@@ -146,6 +150,7 @@ class AudioCacheManager {
         });
         break;
       } catch (err) {
+        this.cleanupVideoFiles(videoId);
         const msg = err instanceof Error ? err.message : String(err);
         console.error(
           `[audioCache] yt-dlp failed for ${videoId} (attempt ${attempt}/2): ${sanitizeYtDlpError(msg)}`
@@ -178,6 +183,19 @@ class AudioCacheManager {
     this.entries.set(videoId, entry);
     this.evictIfNeeded(protectedVideoIds, videoId);
     return entry;
+  }
+
+  private cleanupVideoFiles(videoId: string): void {
+    try {
+      for (const file of fs.readdirSync(config.audioCacheDir)) {
+        const ext = path.extname(file);
+        if (path.basename(file, ext) === videoId) {
+          fs.unlinkSync(path.join(config.audioCacheDir, file));
+        }
+      }
+    } catch {
+      // ignore cleanup errors
+    }
   }
 
   private evictIfNeeded(protectedVideoIds: Set<string>, justAddedId: string): void {

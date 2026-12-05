@@ -20,6 +20,7 @@ ENV PORT=3001
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
+    ffmpeg \
     ca-certificates \
     curl \
   && curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp \

@@ -53,6 +53,8 @@ function setCached<T>(
 export function sanitizeYtDlpError(raw: string): string {
   return raw
     .replace(/--cookies\s+\S+/gi, '--cookies <redacted>')
+    .replace(/--proxy\s+\S+/gi, '--proxy <redacted>')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^@\s/]+@/gi, '$1<redacted>@')
     .replace(/(?:[A-Za-z]:\\|\/(?:tmp|app|var|home|Users)\/)[^\s'"]+/g, '<path>')
     .replace(/\s+/g, ' ')
     .trim()
