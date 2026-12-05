@@ -167,6 +167,8 @@ const translations = {
     continueToAppBtn: 'เริ่มใช้งาน',
     emailConfirmErrorTitle: 'ลิงก์ยืนยันอีเมลไม่ถูกต้องหรือหมดอายุ',
     emailConfirmErrorDesc: 'กรุณาเข้าสู่ระบบหรือขอลิงก์ยืนยันอีเมลใหม่อีกครั้ง',
+    ytFallbackBadge: 'โหมดสำรอง YouTube · เปิดจอค้างไว้',
+    ytFallbackError: 'เล่นเพลงนี้ผ่านโหมดสำรองไม่สำเร็จ (คลิปอาจปิดการฝัง)',
   },
   en: {
     appName: 'listentogether',
@@ -329,6 +331,8 @@ const translations = {
     continueToAppBtn: 'Continue to app',
     emailConfirmErrorTitle: 'Confirmation link invalid or expired',
     emailConfirmErrorDesc: 'Please sign in or request a new confirmation email.',
+    ytFallbackBadge: 'YouTube fallback · Keep screen on',
+    ytFallbackError: 'Fallback playback failed (embedding may be disabled)',
   },
 } as const;
 

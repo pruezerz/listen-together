@@ -24,6 +24,73 @@ const audioSrc = (videoId: string): string => {
     : `/api/audio/${videoId}`;
 };
 
+interface YTPlayer {
+  playVideo: () => void;
+  pauseVideo: () => void;
+  seekTo: (seconds: number, allowSeekAhead?: boolean) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  getPlayerState: () => number;
+  destroy: () => void;
+}
+
+interface YTNamespace {
+  Player: new (
+    element: HTMLElement,
+    options: {
+      videoId: string;
+      width?: string | number;
+      height?: string | number;
+      playerVars?: Record<string, string | number>;
+      events?: {
+        onReady?: (event: { target: YTPlayer }) => void;
+        onStateChange?: (event: { data: number; target: YTPlayer }) => void;
+        onError?: () => void;
+      };
+    }
+  ) => YTPlayer;
+}
+
+declare global {
+  interface Window {
+    YT?: YTNamespace;
+    onYouTubeIframeAPIReady?: () => void;
+  }
+}
+
+let ytApiPromise: Promise<YTNamespace> | null = null;
+
+function loadYouTubeApi(): Promise<YTNamespace> {
+  if (typeof window !== 'undefined' && window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (ytApiPromise) return ytApiPromise;
+
+  ytApiPromise = new Promise<YTNamespace>((resolve, reject) => {
+    const prevReady = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      prevReady?.();
+      if (window.YT?.Player) resolve(window.YT);
+      else reject(new Error('YouTube IFrame API unavailable'));
+    };
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://www.youtube.com/iframe_api"]'
+    );
+    if (!existing) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      script.onerror = () => {
+        ytApiPromise = null;
+        reject(new Error('Failed to load YouTube IFrame API'));
+      };
+      document.head.appendChild(script);
+    }
+  });
+
+  return ytApiPromise;
+}
+
 interface HostPlayerProps {
   room: RoomState;
   carModeOpen: boolean;
@@ -45,6 +112,10 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
   const activeTrackIdRef = useRef<string | null>(null);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const lastSyncSentRef = useRef<number>(0);
+  const ytContainerRef = useRef<HTMLDivElement | null>(null);
+  const ytPlayerRef = useRef<YTPlayer | null>(null);
+  const ytFallbackRef = useRef(false);
+  const handleEndedRef = useRef<() => void>(() => {});
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -52,6 +123,7 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [ytFallback, setYtFallback] = useState(false);
   const [wakeLockEnabled, setWakeLockEnabled] = useState(true);
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [carDimmed, setCarDimmed] = useState(false);
@@ -59,24 +131,58 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
 
   currentTrackRef.current = room.currentTrack;
   queueRef.current = room.queue;
+  ytFallbackRef.current = ytFallback;
+
+  const stopAudioElement = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  }, []);
+
+  const destroyYtPlayer = useCallback(() => {
+    try {
+      ytPlayerRef.current?.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    ytPlayerRef.current = null;
+    if (ytContainerRef.current) ytContainerRef.current.innerHTML = '';
+  }, []);
 
   const emitPlaybackSync = useCallback(
     (force = false) => {
       const now = Date.now();
       if (!force && now - lastSyncSentRef.current < 900) return;
       lastSyncSentRef.current = now;
-      const audio = audioRef.current;
       const track = currentTrackRef.current;
+      let playingNow = false;
+      let currTime = 0;
+      let dur = track?.durationSeconds || 0;
+
+      if (ytFallbackRef.current) {
+        const player = ytPlayerRef.current;
+        playingNow = player?.getPlayerState?.() === 1;
+        currTime = player?.getCurrentTime?.() || 0;
+        const ytDur = player?.getDuration?.() || 0;
+        if (Number.isFinite(ytDur) && ytDur > 0) dur = ytDur;
+      } else {
+        const audio = audioRef.current;
+        playingNow = audio ? !audio.paused && !audio.ended : false;
+        currTime = audio ? audio.currentTime || 0 : 0;
+        if (audio && Number.isFinite(audio.duration) && audio.duration > 0) {
+          dur = audio.duration;
+        }
+      }
+
       getSocket().emit('playback:sync', {
         code: room.code,
         playback: {
           trackId: track?.id ?? null,
-          isPlaying: audio ? !audio.paused && !audio.ended : false,
-          currentTime: audio ? audio.currentTime || 0 : 0,
-          duration:
-            audio && Number.isFinite(audio.duration) && audio.duration > 0
-              ? audio.duration
-              : track?.durationSeconds || 0,
+          isPlaying: playingNow,
+          currentTime: currTime,
+          duration: dur,
           updatedAt: now,
         },
       });
@@ -85,6 +191,10 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
   );
 
   const safePlay = useCallback(async () => {
+    if (ytFallbackRef.current) {
+      ytPlayerRef.current?.playVideo();
+      return;
+    }
     const audio = audioRef.current;
     if (!audio) return;
     try {
@@ -98,10 +208,30 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
     }
   }, []);
 
+  const activateYouTubeFallback = useCallback(
+    (track: TrackItem) => {
+      activeVideoIdRef.current = track.videoId;
+      activeTrackIdRef.current = track.id;
+      stopAudioElement();
+      setAutoplayBlocked(false);
+      setAudioError(null);
+      setIsBuffering(true);
+      setIsPlaying(false);
+      setCurrentTime(0);
+      setDuration(track.durationSeconds || 0);
+      ytFallbackRef.current = true;
+      setYtFallback(true);
+    },
+    [stopAudioElement]
+  );
+
   const loadAndPlayTrack = useCallback(
     (track: TrackItem) => {
       const audio = audioRef.current;
       if (!audio) return;
+      destroyYtPlayer();
+      ytFallbackRef.current = false;
+      setYtFallback(false);
       activeVideoIdRef.current = track.videoId;
       activeTrackIdRef.current = track.id;
       setAudioError(null);
@@ -112,7 +242,7 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
       audio.load();
       void safePlay();
     },
-    [safePlay]
+    [destroyYtPlayer, safePlay]
   );
 
   useEffect(() => {
@@ -123,9 +253,10 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
     if (!track) {
       activeVideoIdRef.current = null;
       activeTrackIdRef.current = null;
-      audio.pause();
-      audio.removeAttribute('src');
-      audio.load();
+      stopAudioElement();
+      destroyYtPlayer();
+      ytFallbackRef.current = false;
+      setYtFallback(false);
       setIsPlaying(false);
       setCurrentTime(0);
       setDuration(0);
@@ -136,25 +267,151 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
     }
 
     if (activeVideoIdRef.current === track.videoId && activeTrackIdRef.current === track.id) {
+      if (track.audioStatus === 'error' && !ytFallbackRef.current && (audio.paused || audio.error)) {
+        activateYouTubeFallback(track);
+      }
       return;
     }
     if (activeVideoIdRef.current === track.videoId) {
       activeTrackIdRef.current = track.id;
       return;
     }
-    loadAndPlayTrack(track);
-  }, [room.currentTrack, loadAndPlayTrack, emitPlaybackSync]);
+    if (track.audioStatus === 'error') {
+      activateYouTubeFallback(track);
+    } else {
+      loadAndPlayTrack(track);
+    }
+  }, [
+    room.currentTrack,
+    loadAndPlayTrack,
+    activateYouTubeFallback,
+    stopAudioElement,
+    destroyYtPlayer,
+    emitPlaybackSync,
+  ]);
+
+  useEffect(() => {
+    const track = room.currentTrack;
+    if (!ytFallback || !track || !ytContainerRef.current) return;
+
+    let cancelled = false;
+    const container = ytContainerRef.current;
+    container.innerHTML = '';
+    const mountEl = document.createElement('div');
+    mountEl.style.width = '100%';
+    mountEl.style.height = '100%';
+    container.appendChild(mountEl);
+
+    void loadYouTubeApi()
+      .then((YT) => {
+        if (cancelled) return;
+        const player = new YT.Player(mountEl, {
+          videoId: track.videoId,
+          width: '100%',
+          height: '100%',
+          playerVars: { autoplay: 1, playsinline: 1, rel: 0, modestbranding: 1 },
+          events: {
+            onReady: (e) => {
+              if (cancelled) return;
+              setIsBuffering(false);
+              e.target.playVideo();
+              emitPlaybackSync(true);
+            },
+            onStateChange: (e) => {
+              if (cancelled) return;
+              if (e.data === 1) {
+                setIsPlaying(true);
+                setIsBuffering(false);
+                setAudioError(null);
+                emitPlaybackSync(true);
+              } else if (e.data === 2) {
+                setIsPlaying(false);
+                emitPlaybackSync(true);
+              } else if (e.data === 3) {
+                setIsBuffering(true);
+              } else if (e.data === 0) {
+                setIsPlaying(false);
+                handleEndedRef.current();
+              }
+            },
+            onError: () => {
+              if (cancelled) return;
+              setIsBuffering(false);
+              setIsPlaying(false);
+              setAudioError(t('ytFallbackError'));
+            },
+          },
+        });
+        ytPlayerRef.current = player;
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setIsBuffering(false);
+          setIsPlaying(false);
+          setAudioError(t('ytFallbackError'));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      destroyYtPlayer();
+    };
+  }, [ytFallback, room.currentTrack?.videoId, room.currentTrack?.id, destroyYtPlayer, emitPlaybackSync, t]);
+
+  useEffect(() => {
+    if (!ytFallback) return;
+    const timer = setInterval(() => {
+      const player = ytPlayerRef.current;
+      if (!player) return;
+      const tCur = player.getCurrentTime?.();
+      const tDur = player.getDuration?.();
+      if (typeof tCur === 'number' && Number.isFinite(tCur)) setCurrentTime(tCur);
+      if (typeof tDur === 'number' && Number.isFinite(tDur) && tDur > 0) setDuration(tDur);
+      emitPlaybackSync(false);
+    }, 500);
+    return () => clearInterval(timer);
+  }, [ytFallback, emitPlaybackSync]);
+
+  const seekTo = useCallback(
+    (seconds: number) => {
+      const target = Math.max(0, seconds);
+      setCurrentTime(target);
+      if (ytFallbackRef.current) {
+        ytPlayerRef.current?.seekTo(target, true);
+      } else if (audioRef.current) {
+        audioRef.current.currentTime = target;
+      }
+      emitPlaybackSync(true);
+    },
+    [emitPlaybackSync]
+  );
 
   const handleTogglePlay = useCallback(() => {
+    if (!currentTrackRef.current) return;
+    if (ytFallbackRef.current) {
+      const player = ytPlayerRef.current;
+      if (!player) return;
+      if (player.getPlayerState() === 1) player.pauseVideo();
+      else player.playVideo();
+      return;
+    }
     const audio = audioRef.current;
-    if (!audio || !currentTrackRef.current) return;
+    if (!audio) return;
     if (audio.paused) void safePlay();
     else audio.pause();
   }, [safePlay]);
 
   const handleRestart = useCallback(() => {
+    if (!currentTrackRef.current) return;
+    if (ytFallbackRef.current) {
+      ytPlayerRef.current?.seekTo(0, true);
+      ytPlayerRef.current?.playVideo();
+      setCurrentTime(0);
+      emitPlaybackSync(true);
+      return;
+    }
     const audio = audioRef.current;
-    if (!audio || !currentTrackRef.current) return;
+    if (!audio) return;
     audio.currentTime = 0;
     void safePlay();
     emitPlaybackSync(true);
@@ -171,23 +428,22 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
   useEffect(() => {
     const socket = getSocket();
     const onExecute = (cmd: PlaybackCommand) => {
-      const audio = audioRef.current;
-      if (!audio) return;
       if (cmd.type === 'play') void safePlay();
-      else if (cmd.type === 'pause') audio.pause();
-      else if (cmd.type === 'toggle') handleTogglePlay();
+      else if (cmd.type === 'pause') {
+        if (ytFallbackRef.current) ytPlayerRef.current?.pauseVideo();
+        else audioRef.current?.pause();
+      } else if (cmd.type === 'toggle') handleTogglePlay();
       else if (cmd.type === 'restart') handleRestart();
       else if (cmd.type === 'skip') handleSkip();
       else if (cmd.type === 'seek' && typeof cmd.value === 'number' && Number.isFinite(cmd.value)) {
-        audio.currentTime = Math.max(0, cmd.value);
-        emitPlaybackSync(true);
+        seekTo(cmd.value);
       }
     };
     socket.on('playback:execute', onExecute);
     return () => {
       socket.off('playback:execute', onExecute);
     };
-  }, [safePlay, handleTogglePlay, handleRestart, handleSkip, emitPlaybackSync]);
+  }, [safePlay, handleTogglePlay, handleRestart, handleSkip, seekTo]);
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -205,28 +461,28 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
       artwork: [{ src: track.thumbnailUrl, sizes: '480x360', type: 'image/jpeg' }],
     });
     navigator.mediaSession.setActionHandler('play', () => void safePlay());
-    navigator.mediaSession.setActionHandler('pause', () => audioRef.current?.pause());
+    navigator.mediaSession.setActionHandler('pause', () => {
+      if (ytFallbackRef.current) ytPlayerRef.current?.pauseVideo();
+      else audioRef.current?.pause();
+    });
     navigator.mediaSession.setActionHandler('nexttrack', handleSkip);
     navigator.mediaSession.setActionHandler('previoustrack', handleRestart);
     navigator.mediaSession.setActionHandler('seekto', (details) => {
-      if (audioRef.current && typeof details.seekTime === 'number') {
-        audioRef.current.currentTime = details.seekTime;
-        emitPlaybackSync(true);
-      }
+      if (typeof details.seekTime === 'number') seekTo(details.seekTime);
     });
     navigator.mediaSession.setActionHandler('seekbackward', (details) => {
-      if (audioRef.current) {
-        audioRef.current.currentTime = Math.max(0, audioRef.current.currentTime - (details.seekOffset || 10));
-        emitPlaybackSync(true);
-      }
+      const cur = ytFallbackRef.current
+        ? ytPlayerRef.current?.getCurrentTime() || 0
+        : audioRef.current?.currentTime || 0;
+      seekTo(cur - (details.seekOffset || 10));
     });
     navigator.mediaSession.setActionHandler('seekforward', (details) => {
-      if (audioRef.current) {
-        audioRef.current.currentTime += details.seekOffset || 10;
-        emitPlaybackSync(true);
-      }
+      const cur = ytFallbackRef.current
+        ? ytPlayerRef.current?.getCurrentTime() || 0
+        : audioRef.current?.currentTime || 0;
+      seekTo(cur + (details.seekOffset || 10));
     });
-  }, [room.currentTrack, safePlay, handleSkip, handleRestart, emitPlaybackSync]);
+  }, [room.currentTrack, safePlay, handleSkip, handleRestart, seekTo]);
 
   useEffect(() => {
     if (!('mediaSession' in navigator)) return;
@@ -276,8 +532,11 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
     const next = queueRef.current[0];
     const audio = audioRef.current;
 
-    if (next && audio) {
+    if (next && audio && next.audioStatus !== 'error') {
       // Swap src synchronously inside onEnded so iOS/Android keeps background audio alive
+      destroyYtPlayer();
+      ytFallbackRef.current = false;
+      setYtFallback(false);
       activeVideoIdRef.current = next.videoId;
       activeTrackIdRef.current = next.id;
       setAudioError(null);
@@ -293,6 +552,7 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
       getSocket().emit('playback:ended', { code: room.code, trackId: finished.id });
     }
   };
+  handleEndedRef.current = handleEnded;
 
   const track = room.currentTrack;
   const effectiveDuration = duration > 0 ? duration : track?.durationSeconds || 0;
@@ -341,9 +601,9 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
         }}
         onEnded={handleEnded}
         onError={() => {
-          setIsBuffering(false);
-          setIsPlaying(false);
-          setAudioError(t('audioErrorTitle'));
+          const current = currentTrackRef.current;
+          if (!current || ytFallbackRef.current || !audioRef.current?.getAttribute('src')) return;
+          activateYouTubeFallback(current);
         }}
       />
 
@@ -538,6 +798,18 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
 
         {track ? (
           <>
+            {ytFallback && (
+              <div className="flex flex-col gap-2.5">
+                <div className="inline-flex self-start items-center px-2.5 py-1 rounded-full bg-[#0B0B0B] text-white text-[11px] font-medium">
+                  {t('ytFallbackBadge')}
+                </div>
+                <div
+                  ref={ytContainerRef}
+                  className="w-full aspect-video max-h-48 rounded-[14px] overflow-hidden bg-[#0B0B0B]"
+                />
+              </div>
+            )}
+
             <div className="flex flex-col gap-1">
               <h2 className="text-[28px] font-semibold tracking-[-0.02em] leading-[1.2] text-[#0B0B0B] line-clamp-2">
                 {track.title}
@@ -553,14 +825,7 @@ export const HostPlayer: React.FC<HostPlayerProps> = ({
                 min={0}
                 max={effectiveDuration || 1}
                 value={Math.min(currentTime, effectiveDuration || 1)}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setCurrentTime(val);
-                  if (audioRef.current) {
-                    audioRef.current.currentTime = val;
-                    emitPlaybackSync(true);
-                  }
-                }}
+                onChange={(e) => seekTo(Number(e.target.value))}
                 style={{
                   background: `linear-gradient(to right, #0B0B0B ${pct}%, #E5E5E5 0%)`,
                 }}
